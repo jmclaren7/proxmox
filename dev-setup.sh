@@ -107,6 +107,20 @@ lxc_is_fixed() {
 
 active_storages() { pvesm status --content "$1" | awk 'NR > 1 && $3 == "active" { print $1 }'; }
 
+# Proxmox leaves a new container's firewall off. On, it drops everything that comes in.
+turn_firewall_on() {
+  local api
+  api="/nodes/$(hostname -s)/lxc/$CT_ID/firewall"
+  pvesh set "$api/options" --enable 1 --policy_in DROP --dhcp 1 >/dev/null
+  if [ -n "$SSH_KEY" ]; then
+    pvesh create "$api/rules" --type in --action ACCEPT --macro SSH --enable 1 >/dev/null
+  fi
+}
+
+datacenter_firewall_is_on() {
+  pvesh get /cluster/firewall/options --output-format json | grep -qE '"enable" *: *"?1'
+}
+
 wait_in_container() { # what command...
   local what=$1 _
   shift
@@ -140,7 +154,7 @@ CONF
 }
 
 proxmox_mode() {
-  local lxc storages template_storage template downloaded net status=0 options=() name
+  local lxc storages template_storage template downloaded net status=0 options=() name incoming="nothing comes in"
   step "Proxmox host: this creates a container and sets that up. The host gets no new packages."
 
   lxc=$(dpkg-query -W -f '${Version}' lxc-pve)
@@ -171,10 +185,12 @@ proxmox_mode() {
 
   net="name=eth0,bridge=$CT_BRIDGE,firewall=1,ip=$CT_IP${CT_GATEWAY:+,gw=$CT_GATEWAY}${CT_VLAN:+,tag=$CT_VLAN}"
   if has tailscale; then options+=(--dev0 /dev/net/tun); fi
+  if [ -n "$SSH_KEY" ]; then incoming="only SSH comes in"; fi
 
   step "Container $CT_ID ($CT_HOSTNAME)"
   echo "Ubuntu $CT_OS, unprivileged, $CT_CORES cores, $CT_MEMORY MB memory, $CT_DISK GB on $CT_STORAGE"
   echo "Network: $net"
+  echo "Firewall: on, $incoming"
   echo "Extras: ${EXTRAS:-none}"
   confirm "Create it?" y || exit 1
 
@@ -188,6 +204,7 @@ proxmox_mode() {
     --unprivileged 1 --features nesting=1,keyctl=1 --onboot 1 --timezone host \
     --cores "$CT_CORES" --memory "$CT_MEMORY" --swap 1024 --rootfs "$CT_STORAGE:$CT_DISK" \
     --net0 "$net" "${options[@]}"
+  turn_firewall_on
   pct start "$CT_ID"
   wait_in_container "network" getent hosts archive.ubuntu.com
 
@@ -211,6 +228,12 @@ proxmox_mode() {
   step "Container $CT_ID is ready"
   echo "Root shell: pct enter $CT_ID"
   if [ -n "$SSH_KEY" ]; then echo "SSH: ssh $SETUP_USER@$(pct exec "$CT_ID" -- hostname -I | awk '{ print $1 }')"; fi
+  echo "Firewall: on, $incoming. To allow more: container $CT_ID > Firewall > Add"
+  if ! datacenter_firewall_is_on; then
+    echo "warning: that has no effect yet, because the firewall of the datacenter is off."
+    echo "         Datacenter > Firewall > Options turns it on. It then also filters access to the"
+    echo "         Proxmox hosts, so first add rules for the addresses you manage them from."
+  fi
 }
 
 # --- This machine ------------------------------------------------------------------------------
