@@ -19,6 +19,8 @@
 #   RUNNER_CONTAINER_ONLY  : y to refuse jobs that do not run in a container of their own
 # Proxmox host only:
 #   CT_ID CT_HOSTNAME CT_OS CT_STORAGE CT_DISK CT_CORES CT_MEMORY CT_BRIDGE CT_VLAN CT_IP CT_GATEWAY
+#
+# Your answers become the defaults of the next run. They are kept in ~/.dev-setup.conf, without the runner token.
 
 set -euo pipefail
 export LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive
@@ -28,6 +30,13 @@ DOCKER_BLOCKED=42   # exit status: the Proxmox host stops Docker from starting c
 
 self=$(realpath "$0")
 yes=0
+
+config="$HOME/.dev-setup.conf"
+remembered=(
+  CT_HOSTNAME CT_OS CT_STORAGE CT_DISK CT_CORES CT_MEMORY CT_BRIDGE CT_VLAN CT_IP CT_GATEWAY
+  SETUP_USER SSH_KEY EXTRAS RUNNER_URL RUNNER_LABELS RUNNER_CONTAINER_ONLY
+)
+declare -A saved=()
 
 common=(
   docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
@@ -53,12 +62,55 @@ user_home() { getent passwd "$SETUP_USER" | cut -d: -f6; }
 # user:group in full: the chown of Ubuntu 26.04 leaves the group alone when given only "user:".
 owner() { echo "$SETUP_USER:$(id -gn "$SETUP_USER")"; }
 
-# ask VARIABLE question default: keeps a value that is already set.
+load_answers() {
+  local line name
+  [ -f "$config" ] || return 0
+  while IFS= read -r line; do
+    for name in "${remembered[@]}"; do
+      if [ "${line%%=*}" = "$name" ]; then saved[$name]=${line#*=}; fi
+    done
+  done < "$config"
+}
+
+# Each question puts its answer in "saved". One that did not come up keeps its last answer.
+save_answers() {
+  local name
+  [ "$yes" = 0 ] || return 0
+  {
+    echo "# Answers of the last dev-setup.sh run: the defaults of the next. Delete this file to start over."
+    for name in "${remembered[@]}"; do
+      if [ -n "${saved[$name]+x}" ]; then echo "$name=${saved[$name]}"; fi
+    done
+  } > "$config"
+  chmod 0600 "$config"
+}
+
+# ask VARIABLE question default: keeps a value that is already set. The last answer replaces the default.
 ask() {
+  local default=${saved[$1]-$3} shown reply=""
+  [ -z "${!1+x}" ] || return 0
+  shown=$default
+  if [ "${#shown}" -gt 40 ]; then shown="${shown:0:12}...${shown: -16}"; fi
+  [ "$yes" = 1 ] || read -erp "$2${shown:+ [$shown]}: " reply
+  saved[$1]=${reply:-$default}
+  printf -v "$1" '%s' "${saved[$1]}"
+}
+
+# ask_optional VARIABLE question: the answer "none" empties the value.
+ask_optional() {
+  [ -z "${!1+x}" ] || return 0
+  saved[$1]=${saved[$1]:-none}
+  ask "$1" "$2, or none" none
+  if [ "${!1}" = none ]; then saved[$1]=""; printf -v "$1" '%s' ""; fi
+}
+
+# ask_prefilled VARIABLE question default: puts the last answer on the line to edit. Blank gives the default.
+ask_prefilled() {
   local reply=""
   [ -z "${!1+x}" ] || return 0
-  [ "$yes" = 1 ] || read -rp "$2${3:+ [$3]}: " reply
-  printf -v "$1" '%s' "${reply:-$3}"
+  [ "$yes" = 1 ] || read -erp "$2: " -i "${saved[$1]-$3}" reply
+  saved[$1]=${reply:-$3}
+  printf -v "$1" '%s' "${saved[$1]}"
 }
 
 # confirm question default(y|n)
@@ -69,13 +121,16 @@ confirm() {
 }
 
 choose_extras() {
-  local entry name known=" "
+  local entry name default known=" "
   if [ -z "${EXTRAS+x}" ]; then
     EXTRAS=""
     [ "$yes" = 1 ] || echo "Extras:"
     for entry in "${extras[@]}"; do
-      if confirm "  ${entry#*|}?" n; then EXTRAS="${EXTRAS:+$EXTRAS }${entry%%|*}"; fi
+      name=${entry%%|*}
+      case " ${saved[EXTRAS]-} " in *" $name "*) default=y ;; *) default=n ;; esac
+      if confirm "  ${entry#*|}?" "$default"; then EXTRAS="${EXTRAS:+$EXTRAS }$name"; fi
     done
+    saved[EXTRAS]=$EXTRAS
   fi
   for entry in "${extras[@]}"; do known+="${entry%%|*} "; done
   for name in $EXTRAS; do
@@ -89,7 +144,7 @@ choose_extras() {
     fi
     ask RUNNER_URL "  Repository or organization URL" ""
     ask RUNNER_TOKEN "  Registration token" ""
-    ask RUNNER_LABELS "  Extra labels, separated by commas" ""
+    ask_optional RUNNER_LABELS "  Extra labels, separated by commas"
     ask RUNNER_CONTAINER_ONLY "  Refuse jobs without a container of their own?" n
     if [ -z "$RUNNER_URL" ] || [ -z "$RUNNER_TOKEN" ]; then die "the runner needs RUNNER_URL and RUNNER_TOKEN"; fi
   fi
@@ -103,6 +158,16 @@ lxc_is_fixed() {
     6.0.0-*) dpkg --compare-versions "$1" ge 6.0.0-2 ;;
     *) dpkg --compare-versions "$1" ge 6.0.5-2 ;;
   esac
+}
+
+# suggest_ip address container-id: a private address gets the container ID as its last number, if that fits.
+suggest_ip() {
+  local private='^((10\.[0-9]+|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]+)\.[0-9]+(/[0-9]+)?$'
+  if [[ "$1" =~ $private ]] && [ "$2" -ge 2 ] && [ "$2" -le 245 ]; then
+    echo "${BASH_REMATCH[1]}.$2${BASH_REMATCH[4]}"
+  else
+    echo "$1"
+  fi
 }
 
 active_storages() { pvesm status --content "$1" | awk 'NR > 1 && $3 == "active" { print $1 }'; }
@@ -169,18 +234,20 @@ proxmox_mode() {
   [ -n "$template_storage" ] || die "no active storage accepts container templates"
 
   ask CT_ID "Container ID" "$(pvesh get /cluster/nextid | tr -d '"')"
-  ask CT_HOSTNAME "Hostname" dev
+  [[ "$CT_ID" =~ ^[1-9][0-9]{2,8}$ ]] || die "a container ID is a number from 100 up, not \"$CT_ID\""
+  ask_prefilled CT_HOSTNAME "Hostname" dev
   ask CT_OS "Ubuntu version (24.04 or 26.04)" 24.04
   ask CT_STORAGE "Storage (${storages//$'\n'/, })" "${storages%%$'\n'*}"
   ask CT_DISK "Disk in GB" 64
   ask CT_CORES "CPU cores" 4
   ask CT_MEMORY "Memory in MB" 8192
   ask CT_BRIDGE "Network bridge" vmbr0
-  ask CT_VLAN "VLAN tag, blank for none" ""
-  ask CT_IP "IP address with prefix (10.0.0.5/24), or dhcp" dhcp
-  if [ "$CT_IP" = dhcp ]; then CT_GATEWAY=""; else ask CT_GATEWAY "Gateway" ""; fi
+  ask_optional CT_VLAN "VLAN tag"
+  saved[CT_IP]=$(suggest_ip "${saved[CT_IP]:-dhcp}" "$CT_ID")
+  ask_prefilled CT_IP "IP address with prefix (10.0.0.5/24), or dhcp" dhcp
+  if [ "$CT_IP" = dhcp ]; then CT_GATEWAY=""; else ask_optional CT_GATEWAY "Gateway"; fi
   ask SETUP_USER "Account to create in the container" dev
-  ask SSH_KEY "SSH public key for $SETUP_USER, blank for none" ""
+  ask_optional SSH_KEY "SSH public key for $SETUP_USER"
   choose_extras
 
   net="name=eth0,bridge=$CT_BRIDGE,firewall=1,ip=$CT_IP${CT_GATEWAY:+,gw=$CT_GATEWAY}${CT_VLAN:+,tag=$CT_VLAN}"
@@ -193,6 +260,7 @@ proxmox_mode() {
   echo "Firewall: on, $incoming"
   echo "Extras: ${EXTRAS:-none}"
   confirm "Create it?" y || exit 1
+  save_answers
 
   pveam update >/dev/null || echo "warning: could not refresh the template list"
   template=$(pveam available --section system | awk '{ print $2 }' | grep "^ubuntu-$CT_OS-standard_" | sort -V | tail -n 1 || true)
@@ -375,9 +443,10 @@ local_mode() {
 
   ask SETUP_USER "Account to set up" "${SUDO_USER:-dev}"
   if id "$SETUP_USER" >/dev/null 2>&1; then SSH_KEY=${SSH_KEY-}; fi
-  ask SSH_KEY "SSH public key for $SETUP_USER, blank for none" ""
+  ask_optional SSH_KEY "SSH public key for $SETUP_USER"
   choose_extras
   if has runner && [ "$SETUP_USER" = root ]; then die "the runner does not run as root: pick another account"; fi
+  save_answers
 
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
@@ -411,4 +480,5 @@ done
 [ "$(id -u)" = 0 ] || die "run it as root: sudo bash $0"
 [ "$yes" = 1 ] || [ -t 0 ] || die "no terminal to ask questions on: run it from a file, or add --yes"
 
+load_answers
 if command -v pveversion >/dev/null; then proxmox_mode; else local_mode; fi
