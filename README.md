@@ -1,2 +1,15 @@
 # Proxmox
 Scripts for managing Proxmox servers
+
+
+## dev-setup.sh
+Sets up an x64 Ubuntu 24.04 or 26.04 machine for development. On a Proxmox host it creates an unprivileged container instead and sets that up; the host gets no new packages.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jmclaren7/proxmox/refs/heads/main/dev-setup.sh -o dev-setup.sh && bash dev-setup.sh
+```
+
+- **Always installed:** Docker with buildx and compose, git, gh, build tools, Python, Node 24 with pnpm, Bun, Go, Rust, the PostgreSQL client, ffmpeg, shellcheck, the libraries Chromium needs, and common command line tools
+- **Asked for:** Windows cross-build tools, SD card image tools, Claude Code, Tailscale, a GitHub Actions runner
+- **Unattended:** set the answers as environment variables and add `--yes`; `bash dev-setup.sh --help` lists them
+- **Docker in a container** needs `lxc-pve` 6.0.5-2 or newer (Proxmox 9), or 6.0.0-2 (Proxmox 8); the script checks this first
