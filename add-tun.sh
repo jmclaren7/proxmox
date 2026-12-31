@@ -12,19 +12,17 @@ VMID=${1:-}
 conf="/etc/pve/lxc/$VMID.conf"
 [ -f "$conf" ] || { echo "error: this host has no container $VMID" >&2; exit 1; }
 
-# The current settings only: snapshots and pending changes follow in [sections].
-current=$(sed '/^\[/,$d' "$conf")
-if grep -qE '^(dev[0-9]+|lxc\.mount\.entry): .*/dev/net/tun' <<< "$current"; then
-  echo "Container $VMID has /dev/net/tun already"
-  exit 0
+# Settings in use, and those that wait for a restart under [pve:pending]. Snapshots have other [sections].
+settings=$(awk '/^\[/ { skip = !/^\[pve:pending\]/ } !skip' "$conf")
+if grep -qE '^(dev[0-9]+|lxc\.mount\.entry): .*/dev/net/tun' <<< "$settings"; then
+  echo "Container $VMID is set up for /dev/net/tun already"
+else
+  slot=0
+  while grep -q "^dev$slot:" <<< "$settings"; do slot=$((slot + 1)); done
+  pct set "$VMID" "--dev$slot" /dev/net/tun
+  echo "Added /dev/net/tun to container $VMID"
 fi
 
-slot=0
-while grep -q "^dev$slot:" <<< "$current"; do slot=$((slot + 1)); done
-pct set "$VMID" "--dev$slot" /dev/net/tun
-
 if [ "$(pct status "$VMID")" = "status: running" ] && ! pct exec "$VMID" -- test -c /dev/net/tun; then
-  echo "Added /dev/net/tun to container $VMID. Restart it to finish: pct reboot $VMID"
-else
-  echo "Added /dev/net/tun to container $VMID"
+  echo "Restart the container to finish: pct reboot $VMID"
 fi
